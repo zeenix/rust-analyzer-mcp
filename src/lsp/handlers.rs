@@ -1,14 +1,14 @@
-use anyhow::Result;
-use log::{info, warn};
+use anyhow::{anyhow, Result};
+use log::{debug, info, warn};
 use serde_json::{json, Value};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use super::{client::RustAnalyzerClient, connection::Flycheck};
 use crate::{
     config::{
         DOCUMENT_OPEN_DELAY_MILLIS, FLYCHECK_REQUEST_ATTEMPTS, FLYCHECK_START_TIMEOUT_SECS,
-        FLYCHECK_TIMEOUT_SECS, WORKSPACE_LOAD_TIMEOUT_SECS,
+        FLYCHECK_TIMEOUT_SECS, SYMBOLS_RETRY_INTERVAL_MILLIS, WORKSPACE_LOAD_TIMEOUT_SECS,
     },
     uri,
 };
@@ -130,13 +130,44 @@ impl RustAnalyzerClient {
         self.send_request("workspace/symbol", Some(params)).await
     }
 
+    /// The symbols of the document at `uri`.
+    ///
+    /// Does not need the whole workspace to be loaded, only the document itself. Fails if
+    /// rust-analyzer does not get to the document in time.
     pub async fn document_symbols(&mut self, uri: &str) -> Result<Value> {
-        let params = json!({
-            "textDocument": { "uri": uri }
-        });
+        let deadline = Instant::now() + Duration::from_secs(WORKSPACE_LOAD_TIMEOUT_SECS);
+        let mut quiescent = self.quiescent.subscribe();
 
-        self.send_request("textDocument/documentSymbol", Some(params))
-            .await
+        loop {
+            let loaded = *quiescent.borrow_and_update();
+            let params = json!({
+                "textDocument": { "uri": uri }
+            });
+            let symbols = self
+                .send_request_until("textDocument/documentSymbol", Some(params), Some(deadline))
+                .await?;
+
+            // rust-analyzer answers `null` while it reads the files of a workspace, which looks
+            // like a document with nothing in it. Such an answer is only final if the workspace
+            // was loaded all along. A reload that starts during the request is reported before
+            // the answer to it.
+            if !symbols.is_null() || (loaded && !quiescent.has_changed()?) {
+                return Ok(symbols);
+            }
+
+            debug!("No symbols for {uri} yet, asking again");
+            // rust-analyzer usually knows the document long before the whole workspace is loaded,
+            // so do not wait for the load only.
+            let retry_at = Instant::now() + Duration::from_millis(SYMBOLS_RETRY_INTERVAL_MILLIS);
+            let _ = tokio::time::timeout_at(retry_at.min(deadline), quiescent.changed()).await;
+            if Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "rust-analyzer did not provide the symbols of {uri} within \
+                     {WORKSPACE_LOAD_TIMEOUT_SECS}s, because it is still loading the workspace. \
+                     Ask again once it has settled."
+                ));
+            }
+        }
     }
 
     pub async fn formatting(&mut self, uri: &str) -> Result<Value> {

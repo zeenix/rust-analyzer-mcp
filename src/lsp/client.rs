@@ -14,6 +14,7 @@ use tokio::{
     process::{Child, Command},
     sync::{oneshot, watch, Mutex},
     task::JoinHandle,
+    time::Instant,
 };
 
 use crate::{
@@ -197,12 +198,24 @@ impl RustAnalyzerClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value> {
+        self.send_request_until(method, params, None).await
+    }
+
+    /// Like [`Self::send_request`], but does not wait for an answer beyond `deadline`.
+    pub(super) async fn send_request_until(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
         for attempt in 1..REQUEST_ATTEMPTS {
-            let answer = self.send_request_once(method, params.clone()).await;
+            let answer = self
+                .send_request_once(method, params.clone(), deadline)
+                .await;
             let Err(e) = &answer else {
                 return answer;
             };
-            if !superseded(e) {
+            if !superseded(e) || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return answer;
             }
 
@@ -212,10 +225,15 @@ impl RustAnalyzerClient {
             );
         }
 
-        self.send_request_once(method, params).await
+        self.send_request_once(method, params, deadline).await
     }
 
-    async fn send_request_once(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+    async fn send_request_once(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
         let mut request_id_lock = self.request_id.lock().await;
         let id = *request_id_lock;
         *request_id_lock += 1;
@@ -251,7 +269,9 @@ impl RustAnalyzerClient {
 
         // Wait for response with timeout. The channel only closes unanswered when the reader
         // task gave up on rust-analyzer's stdout, i.e. rust-analyzer is gone.
-        match tokio::time::timeout(Duration::from_secs(LSP_REQUEST_TIMEOUT_SECS), rx).await {
+        let timeout = Instant::now() + Duration::from_secs(LSP_REQUEST_TIMEOUT_SECS);
+        let deadline = deadline.map_or(timeout, |deadline| deadline.min(timeout));
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(answer)) => answer.map_err(|message| anyhow!("{message}")),
             Ok(Err(_)) => Err(anyhow!("rust-analyzer exited before responding")),
             Err(_) => {
