@@ -2,7 +2,7 @@ use anyhow::Result;
 use log::{debug, error, info, warn};
 use serde_json::json;
 use std::path::PathBuf;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
 use crate::{
     lsp::RustAnalyzerClient,
@@ -125,24 +125,66 @@ impl RustAnalyzerMCPServer {
         uri::absolute(&path)
     }
 
-    /// Runs the server until its stdin reaches EOF or a shutdown signal arrives.
+    /// Runs the server on stdin and stdout until stdin reaches EOF or a shutdown signal arrives.
     ///
-    /// Installs process-wide signal handlers that remain in effect after this returns. Reads
-    /// stdin through [`tokio::io::stdin`], whose parked blocking read cannot be cancelled: after
-    /// a signal-triggered exit the caller must not wait for the runtime to shut down on its own.
-    /// See this crate's `main.rs`, which uses [`tokio::runtime::Runtime::shutdown_background`].
+    /// The shutdown signals are SIGINT, SIGTERM and SIGHUP on Unix, and Ctrl+C and console-close
+    /// events on Windows. This installs process-wide handlers for them. On Unix, the handlers
+    /// remain in effect after this returns, so these signals no longer terminate the process on
+    /// their own.
+    ///
+    /// Reads stdin through [`tokio::io::stdin`], whose parked blocking read cannot be cancelled:
+    /// after a signal-triggered exit the caller must not wait for the runtime to shut down on its
+    /// own. See this crate's `main.rs`, which uses
+    /// [`tokio::runtime::Runtime::shutdown_background`].
+    ///
+    /// Shuts rust-analyzer down before returning, also when reading or writing failed. The first
+    /// such failure is the error returned.
     pub async fn run(&mut self) -> Result<()> {
+        // Created once, up front: the streams buffer signals delivered while a request is being
+        // handled, and installing a handler permanently replaces the default disposition on Unix,
+        // so every signal must be consumed by the server to have an effect.
+        let shutdown = ShutdownSignal::new()?;
+
+        self.serve(tokio::io::stdin(), tokio::io::stdout(), Some(shutdown))
+            .await
+    }
+
+    /// Runs the server on the given streams until `reader` reaches EOF.
+    ///
+    /// Requests are read from `reader` and responses are written to `writer`, one JSON-RPC
+    /// message per line. Both streams are buffered internally, and `writer` is flushed after
+    /// every response.
+    ///
+    /// Unlike [`Self::run`], this leaves the handling of signals to the caller.
+    ///
+    /// Shuts rust-analyzer down before returning, also when reading or writing failed. The first
+    /// such failure is the error returned.
+    pub async fn run_with_streams<R, W>(&mut self, reader: R, writer: W) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        self.serve(reader, writer, None).await
+    }
+
+    /// Serves requests until `reader` reaches EOF, an I/O error occurs or `shutdown` fires.
+    ///
+    /// Without a `shutdown` signal, only the streams end the session.
+    async fn serve<R, W>(
+        &mut self,
+        reader: R,
+        writer: W,
+        mut shutdown: Option<ShutdownSignal>,
+    ) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
         info!("Starting rust-analyzer MCP server");
 
-        let stdin = tokio::io::stdin();
-        let stdout = tokio::io::stdout();
-        let mut reader = BufReader::new(stdin);
-        let mut writer = BufWriter::new(stdout);
+        let mut reader = BufReader::new(reader);
+        let mut writer = BufWriter::new(writer);
 
-        // Created once, up front: the streams buffer signals delivered while a request is being
-        // handled, and installing a handler permanently replaces the default disposition, so
-        // every signal must be consumed here to have an effect.
-        let mut shutdown = ShutdownSignal::new()?;
         // How many shutdown signals were consumed; the second one escalates the cleanup below.
         let mut signals_seen = 0u32;
         // The first fatal I/O error, reported only after the cleanup ran.
@@ -154,10 +196,10 @@ impl RustAnalyzerMCPServer {
             // we shut down and discard it anyway.
             let bytes_read = tokio::select! {
                 // Biased with the signal arm first: a signal that latched while a request was
-                // being handled must win over lines already buffered on stdin, so that no new
+                // being handled must win over lines already buffered in the reader, so that no new
                 // request is accepted after shutdown was requested.
                 biased;
-                _ = shutdown.recv() => {
+                _ = shutdown_requested(&mut shutdown) => {
                     info!("Received shutdown signal");
                     signals_seen += 1;
                     break;
@@ -165,7 +207,7 @@ impl RustAnalyzerMCPServer {
                 read = reader.read_line(&mut line) => match read {
                     Ok(n) => n,
                     Err(e) => {
-                        error!("Error reading from stdin: {}", e);
+                        error!("Error reading a request: {}", e);
                         result = Err(e.into());
                         break;
                     }
@@ -200,7 +242,7 @@ impl RustAnalyzerMCPServer {
             // cold-starts rust-analyzer can run for minutes.
             let response = tokio::select! {
                 biased;
-                _ = shutdown.recv() => {
+                _ = shutdown_requested(&mut shutdown) => {
                     info!("Received shutdown signal");
                     signals_seen += 1;
                     break;
@@ -216,8 +258,8 @@ impl RustAnalyzerMCPServer {
                     break;
                 }
             };
-            // Also raced against the signals: if the host stops reading stdout, a response that
-            // fills the pipe would otherwise block here forever with the signals unpolled.
+            // Also raced against the signals: if the client stops reading, a response that fills
+            // the stream would otherwise block here forever with the signals unpolled.
             let written = async {
                 writer.write_all(response_json.as_bytes()).await?;
                 writer.write_all(b"\n").await?;
@@ -225,7 +267,7 @@ impl RustAnalyzerMCPServer {
             };
             let written = tokio::select! {
                 biased;
-                _ = shutdown.recv() => {
+                _ = shutdown_requested(&mut shutdown) => {
                     info!("Received shutdown signal");
                     signals_seen += 1;
                     break;
@@ -233,7 +275,7 @@ impl RustAnalyzerMCPServer {
                 written = written => written,
             };
             if let Err(e) = written {
-                error!("Error writing to stdout: {}", e);
+                error!("Error writing a response: {}", e);
                 result = Err(e.into());
                 break;
             }
@@ -242,15 +284,18 @@ impl RustAnalyzerMCPServer {
         // Cleanup. client.shutdown() bounds its own graceful handshake and always ends up
         // killing the process, so this cannot stall. A second signal — counting the one that may
         // have triggered the exit — skips the handshake and kills rust-analyzer immediately.
+        //
+        // The client is taken out so that a later session starts a new one. A client that was shut
+        // down can look alive for a moment, until the task that reads its output has finished.
         info!("Shutting down");
-        if let Some(client) = &mut self.client {
+        if let Some(mut client) = self.client.take() {
             let graceful = {
                 let shutting_down = client.shutdown();
                 tokio::pin!(shutting_down);
                 loop {
                     tokio::select! {
                         biased;
-                        _ = shutdown.recv() => {
+                        _ = shutdown_requested(&mut shutdown) => {
                             signals_seen += 1;
                             if signals_seen >= 2 {
                                 info!("Received another shutdown signal, killing rust-analyzer");
@@ -365,6 +410,15 @@ impl RustAnalyzerMCPServer {
     }
 }
 
+/// Completes when the next shutdown signal arrives, or never without a signal to wait for.
+/// Cancellation-safe.
+async fn shutdown_requested(signal: &mut Option<ShutdownSignal>) {
+    match signal {
+        Some(signal) => signal.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Merged stream of the signals that request server shutdown.
 ///
 /// SIGINT, SIGTERM and SIGHUP on Unix; Ctrl+C and console-close events on Windows. The streams
@@ -428,7 +482,7 @@ impl ShutdownSignal {
         }
         #[cfg(not(any(unix, windows)))]
         {
-            // No signal support; only a stdin EOF stops the server.
+            // No signal support; only an EOF or an I/O error stops the server.
             std::future::pending::<()>().await;
         }
     }
@@ -437,6 +491,19 @@ impl ShutdownSignal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_session_leaves_no_client_behind() {
+        let mut server = RustAnalyzerMCPServer::with_workspace(workspace());
+        server.client = Some(RustAnalyzerClient::new(workspace(), json!({})));
+
+        server
+            .run_with_streams(tokio::io::empty(), tokio::io::sink())
+            .await
+            .unwrap();
+
+        assert!(server.client.is_none());
+    }
 
     #[test]
     fn file_paths_are_resolved_however_they_are_spelled() {
