@@ -492,6 +492,19 @@ impl ShutdownSignal {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_session_leaves_no_client_behind() {
+        let mut server = RustAnalyzerMCPServer::with_workspace(workspace());
+        server.client = Some(RustAnalyzerClient::new(workspace(), json!({})));
+
+        server
+            .run_with_streams(tokio::io::empty(), tokio::io::sink())
+            .await
+            .unwrap();
+
+        assert!(server.client.is_none());
+    }
+
     #[test]
     fn file_paths_are_resolved_however_they_are_spelled() {
         let server = RustAnalyzerMCPServer::with_workspace(workspace());
