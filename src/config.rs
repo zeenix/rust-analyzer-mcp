@@ -26,3 +26,7 @@ pub const FLYCHECK_TIMEOUT_SECS: u64 = 30;
 /// How long to wait for rust-analyzer to finish loading a workspace before asking it something
 /// whose answer depends on the whole of it, in seconds.
 pub const WORKSPACE_LOAD_TIMEOUT_SECS: u64 = 30;
+
+/// How long to wait before asking again for the symbols of a file that rust-analyzer does not know
+/// yet.
+pub const SYMBOLS_RETRY_INTERVAL_MILLIS: u64 = 100;

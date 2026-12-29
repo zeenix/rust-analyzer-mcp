@@ -14,6 +14,7 @@ use tokio::{
     process::{Child, Command},
     sync::{oneshot, watch, Mutex},
     task::JoinHandle,
+    time::Instant,
 };
 
 use crate::{
@@ -197,12 +198,24 @@ impl RustAnalyzerClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value> {
+        self.send_request_until(method, params, None).await
+    }
+
+    /// Like [`Self::send_request`], but does not wait for an answer beyond `deadline`.
+    pub(super) async fn send_request_until(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
         for attempt in 1..REQUEST_ATTEMPTS {
-            let answer = self.send_request_once(method, params.clone()).await;
+            let answer = self
+                .send_request_once(method, params.clone(), deadline)
+                .await;
             let Err(e) = &answer else {
                 return answer;
             };
-            if !superseded(e) {
+            if !superseded(e) || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return answer;
             }
 
@@ -212,10 +225,15 @@ impl RustAnalyzerClient {
             );
         }
 
-        self.send_request_once(method, params).await
+        self.send_request_once(method, params, deadline).await
     }
 
-    async fn send_request_once(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+    async fn send_request_once(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
         let mut request_id_lock = self.request_id.lock().await;
         let id = *request_id_lock;
         *request_id_lock += 1;
@@ -251,7 +269,9 @@ impl RustAnalyzerClient {
 
         // Wait for response with timeout. The channel only closes unanswered when the reader
         // task gave up on rust-analyzer's stdout, i.e. rust-analyzer is gone.
-        match tokio::time::timeout(Duration::from_secs(LSP_REQUEST_TIMEOUT_SECS), rx).await {
+        let timeout = Instant::now() + Duration::from_secs(LSP_REQUEST_TIMEOUT_SECS);
+        let deadline = deadline.map_or(timeout, |deadline| deadline.min(timeout));
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(answer)) => answer.map_err(|message| anyhow!("{message}")),
             Ok(Err(_)) => Err(anyhow!("rust-analyzer exited before responding")),
             Err(_) => {
@@ -729,6 +749,31 @@ mod tests {
         // And the check that reports on the new content is asked for again.
         let sent = written(&mut client, &mut child).await;
         assert_eq!(sent.matches("textDocument/didSave").count(), 2, "{sent}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn symbols_are_given_up_on_at_the_deadline() {
+        let (mut client, _child) = client_with_fake_stdin();
+
+        // Stand in for rust-analyzer: answer the first request just before the deadline, when it
+        // still does not know the document, and never answer the next one.
+        let pending_requests = Arc::clone(&client.pending_requests);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(29_850)).await;
+            let mut pending_requests = pending_requests.lock().await;
+            for (_, request) in pending_requests.drain() {
+                request.send(Ok(Value::Null)).unwrap();
+            }
+        });
+
+        let started = Instant::now();
+        let symbols = client.document_symbols(URI).await;
+
+        assert!(symbols.is_err(), "{symbols:?}");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(31), "{elapsed:?}");
+        assert!(client.pending_requests.lock().await.is_empty());
     }
 
     #[cfg(unix)]
