@@ -5,6 +5,7 @@ mod integration {
     mod mcp_server_test;
     mod notifications;
     mod rename;
+    mod set_workspace;
     mod shared_test;
     mod shutdown;
     mod symbols;
