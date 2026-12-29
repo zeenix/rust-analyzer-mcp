@@ -117,5 +117,8 @@ while read -r _ length; do
 done
 "#;
 
-/// How long the server gets to respond and exit. This only matters if it hangs.
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the server gets to respond and exit.
+///
+/// This is shorter than the 30 seconds that the server waits for a workspace to load, so a test
+/// fails when the server waits for a load that never finishes.
+const TIMEOUT: Duration = Duration::from_secs(20);

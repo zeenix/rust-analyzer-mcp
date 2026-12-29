@@ -753,6 +753,31 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
+    async fn symbols_are_given_up_on_at_the_deadline() {
+        let (mut client, _child) = client_with_fake_stdin();
+
+        // Stand in for rust-analyzer: answer the first request just before the deadline, when it
+        // still does not know the document, and never answer the next one.
+        let pending_requests = Arc::clone(&client.pending_requests);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(29_850)).await;
+            let mut pending_requests = pending_requests.lock().await;
+            for (_, request) in pending_requests.drain() {
+                request.send(Ok(Value::Null)).unwrap();
+            }
+        });
+
+        let started = Instant::now();
+        let symbols = client.document_symbols(URI).await;
+
+        assert!(symbols.is_err(), "{symbols:?}");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(31), "{elapsed:?}");
+        assert!(client.pending_requests.lock().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
     async fn diagnostics_are_asked_for_and_waited_on() {
         let (mut client, mut child) = client_with_fake_stdin();
         client.quiescent.send_replace(true);

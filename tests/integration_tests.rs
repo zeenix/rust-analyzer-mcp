@@ -10,6 +10,7 @@ mod integration {
     mod shared_test;
     mod shutdown;
     mod symbols;
+    mod symbols_while_loading;
 }
 mod unit {
     mod protocol {
