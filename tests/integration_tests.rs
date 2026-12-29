@@ -1,6 +1,7 @@
 mod integration {
     mod diagnostics;
     mod edits;
+    mod fake_rust_analyzer;
     mod features;
     mod mcp_server_test;
     mod notifications;
